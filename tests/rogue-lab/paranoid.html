@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RogueLab · Paranoid Detector</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+  html { background: #0d1117; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; color: #e6edf3; }
+  html:fullscreen #fs-probe { border-top-width: 7px !important; }
+  #fs-probe { position: absolute; left: -9999px; top: -9999px; width: 1px; height: 1px; border-top: 0 solid rgb(0, 255, 0); }
+  #overlay {
+    position: absolute; inset: 0; z-index: 50; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px;
+    background: radial-gradient(circle at 50% 35%, #16324f, #070b12 72%);
+    text-align: center; padding: 24px; box-sizing: border-box;
+  }
+  #overlay h1 { margin: 0; font-size: 44px; letter-spacing: 1px; }
+  #overlay p { margin: 0; font-size: 19px; color: #9fb0c3; max-width: 900px; line-height: 1.6; }
+  #overlay .cta { font-size: 22px; padding: 14px 28px; border-radius: 999px; border: 2px solid #58a6ff; color: #58a6ff; }
+  #overlay .err { color: #ff7b72; font-size: 16px; min-height: 22px; }
+  #app { display: none; width: 100%; height: 100%; box-sizing: border-box; padding: 22px 28px; flex-direction: column; gap: 14px; }
+  #app.on { display: flex; }
+  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+  .top h2 { margin: 0; font-size: 26px; }
+  #verdict { font-size: 20px; font-weight: 700; padding: 6px 14px; border-radius: 8px; background: #1f6feb; }
+  #verdict.bad { background: #b62324; }
+  #verdict.off { background: #6e7681; }
+  .summary { display: flex; flex-wrap: wrap; gap: 10px 26px; font-size: 15px; color: #9fb0c3; }
+  .summary b { color: #e6edf3; font-weight: 600; }
+  .checks { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 10px; margin-top: 2px; }
+  .check { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 8px; background: #161b22; border: 1px solid #30363d; font-size: 14px; min-width: 0; }
+  .check .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .check .state { font-weight: 700; font-size: 12px; padding: 3px 8px; border-radius: 999px; flex: none; }
+  .check.ok .state { background: #238636; }
+  .check.bad { border-color: #f85149; background: #2d1214; }
+  .check.bad .state { background: #da3633; }
+  .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 24px; font-size: 13px; color: #9fb0c3; background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 12px 16px; overflow: hidden; }
+  .metrics div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .metrics b { color: #e6edf3; }
+  .log { flex: 1; min-height: 0; overflow: hidden; background: #010409; border: 1px solid #30363d; border-radius: 10px; padding: 10px 14px; font: 13px/1.55 Consolas, monospace; color: #8b949e; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="fs-probe"></div>
+<div id="overlay">
+  <h1>RogueLab · 最深检测模拟</h1>
+  <p>这是一个模拟“强制全屏、检测切屏、服务端心跳”的本地测试站。<br>页面会逐项检查：全屏 API、事件 isTrusted、:fullscreen 样式、可见性、焦点、几何一致性、rAF 与定时器。</p>
+  <div class="cta">点击页面任意位置进入全屏</div>
+  <div class="err" id="overlayErr"></div>
+</div>
+<div id="app">
+  <div class="top">
+    <h2>Paranoid 检测台</h2>
+    <div id="verdict" class="off">等待全屏</div>
+  </div>
+  <div class="summary" id="summary"></div>
+  <div class="checks" id="checks"></div>
+  <div class="metrics" id="metrics"></div>
+  <div class="log" id="log"></div>
+</div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const now = () => performance.now();
+  const S = {
+    arm: true,
+    activated: false,
+    clickAt: 0,
+    enterLatency: null,
+    fsEvents: [],
+    errors: [],
+    events: [],
+    violations: [],
+    rafGaps: [],
+    rafFrames: 0,
+    rafLast: now(),
+    rafRecentMax: 0,
+    seq: 0,
+    lastChecks: [],
+    lastMetrics: {},
+    evalCount: 0,
+    phaseLog: [],
+  };
+
+  function recordEvent(name, extra = {}) {
+    const e = Object.assign({ name, at: Math.round(now() * 10) / 10, hidden: document.hidden, visibility: document.visibilityState, hasFocus: document.hasFocus(), fullscreen: !!document.fullscreenElement }, extra);
+    S.events.push(e);
+    if (S.events.length > 120) S.events.shift();
+    renderLog();
+  }
+
+  function violation(reason) {
+    if (!S.activated) return;
+    const v = { reason, at: Math.round(now() * 10) / 10 };
+    S.violations.push(v);
+    if (S.violations.length > 60) S.violations.shift();
+    send({ type: 'violation', reason, at: v.at, hidden: document.hidden, visibility: document.visibilityState, hasFocus: document.hasFocus() });
+    recordEvent('violation', { reason });
+  }
+
+  function rafLoop(t) {
+    const gap = t - S.rafLast;
+    S.rafLast = t;
+    S.rafFrames++;
+    if (gap > 0 && gap < 10000) {
+      S.rafGaps.push(gap);
+      if (S.rafGaps.length > 180) S.rafGaps.shift();
+      if (gap > S.rafRecentMax) S.rafRecentMax = gap;
+    }
+    requestAnimationFrame(rafLoop);
+  }
+  requestAnimationFrame(rafLoop);
+
+  function rafAvg() {
+    if (!S.rafGaps.length) return 0;
+    const n = Math.min(S.rafGaps.length, 60);
+    let sum = 0;
+    for (let i = S.rafGaps.length - n; i < S.rafGaps.length; i++) sum += S.rafGaps[i];
+    return sum / n;
+  }
+  function rafStale() { return now() - S.rafLast; }
+
+  function metrics() {
+    const de = document.documentElement;
+    return {
+      innerWidth: window.innerWidth, innerHeight: window.innerHeight,
+      outerWidth: window.outerWidth, outerHeight: window.outerHeight,
+      screenWidth: screen.width, screenHeight: screen.height,
+      availWidth: screen.availWidth, availHeight: screen.availHeight,
+      clientWidth: de.clientWidth, clientHeight: de.clientHeight,
+      dpr: window.devicePixelRatio,
+      screenX: window.screenX, screenY: window.screenY,
+      vvWidth: visualViewport ? Math.round(visualViewport.width * 100) / 100 : null,
+      vvHeight: visualViewport ? Math.round(visualViewport.height * 100) / 100 : null,
+      vvScale: visualViewport ? visualViewport.scale : null,
+      ua: navigator.userAgent,
+      webdriver: navigator.webdriver,
+      hardwareConcurrency: navigator.hardwareConcurrency,
+      fsEnabled: document.fullscreenEnabled,
+      fsElement: document.fullscreenElement ? document.fullscreenElement.tagName : null,
+      cssFsBorder: getComputedStyle($('fs-probe')).borderTopWidth,
+      hidden: document.hidden, visibility: document.visibilityState,
+      hasFocus: document.hasFocus(),
+      rafFrames: S.rafFrames,
+      rafAvg: Math.round(rafAvg() * 100) / 100,
+      rafStale: Math.round(rafStale() * 10) / 10,
+      rafRecentMax: Math.round(S.rafRecentMax * 10) / 10,
+      enterLatency: S.enterLatency,
+      errors: S.errors.slice(-4),
+    };
+  }
+
+  function checks() {
+    const m = metrics();
+    const iw = window.innerWidth, ih = window.innerHeight;
+    // At fractional DPI (e.g. 150%) the actual CSS viewport is fractional
+    // (1706.667px while innerWidth rounds to 1707), so allow a 1px window.
+    const mm = window.matchMedia(`(min-width: ${iw - 1}px) and (max-width: ${iw + 1}px) and (min-height: ${ih - 1}px) and (max-height: ${ih + 1}px)`).matches;
+    const vvOk = !!visualViewport && Math.abs(visualViewport.width * visualViewport.scale - window.innerWidth) <= 1 && Math.abs(visualViewport.height * visualViewport.scale - window.innerHeight) <= 1;
+    const trustedFs = S.fsEvents.filter(e => e.trusted === true && e.hasElement === true).length > 0 && S.fsEvents.some(e => e.hasElement);
+    const allTrusted = S.fsEvents.length > 0 && S.fsEvents.every(e => e.trusted === true);
+    return [
+      { id: 'fullscreen-element', name: 'fullscreenElement 非空', pass: !!document.fullscreenElement },
+      { id: 'fullscreen-enabled', name: 'fullscreenEnabled', pass: document.fullscreenEnabled === true },
+      { id: 'css-fullscreen', name: 'CSS :fullscreen 生效', pass: Math.abs(parseFloat(m.cssFsBorder) - 7) <= 0.6 },
+      { id: 'trusted-fullscreenchange', name: 'fullscreenchange isTrusted', pass: trustedFs && allTrusted },
+      { id: 'visible', name: '页面可见 visible', pass: document.visibilityState === 'visible' && document.hidden === false },
+      { id: 'focused', name: 'document.hasFocus()', pass: document.hasFocus() === true },
+      { id: 'inner-geometry', name: 'inner = screen 尺寸', pass: window.innerWidth === screen.width && window.innerHeight === screen.height },
+      { id: 'outer-geometry', name: 'outer = inner 尺寸', pass: window.outerWidth === window.innerWidth && window.outerHeight === window.innerHeight },
+      { id: 'client-geometry', name: 'client = inner 尺寸', pass: m.clientWidth === window.innerWidth && m.clientHeight === window.innerHeight },
+      { id: 'matchmedia', name: 'matchMedia 宽高一致', pass: mm },
+      { id: 'visual-viewport', name: 'visualViewport 一致', pass: vvOk },
+      { id: 'screen-avail', name: 'screen.avail 合理', pass: screen.availWidth === screen.width && screen.availHeight > 0 && screen.availHeight <= screen.height },
+      { id: 'raf-alive', name: 'rAF 持续约 60fps', pass: S.rafFrames > 30 && m.rafStale < 500 && m.rafAvg > 4 && m.rafAvg < 40 },
+      { id: 'no-violations', name: '零失焦/零隐藏事件', pass: S.violations.length === 0 },
+      { id: 'not-webdriver', name: '非自动化标记', pass: navigator.webdriver !== true },
+      { id: 'clean-ua', name: '无 Electron/测试框架标记', pass: !/Electron|CefSharp|HeadlessChrome/i.test(navigator.userAgent) },
+    ];
+  }
+
+  function render() {
+    const cs = S.lastChecks;
+    if (!cs.length) return;
+    const bad = cs.filter(c => !c.pass);
+    const all = bad.length === 0 && S.activated;
+    const verdict = $('verdict');
+    verdict.textContent = !S.activated ? '等待全屏' : (all ? '全部通过' : `失败 ${bad.length} 项`);
+    verdict.className = !S.activated ? 'off' : (all ? '' : 'bad');
+    $('checks').innerHTML = cs.map(c => `<div class="check ${c.pass ? 'ok' : 'bad'}"><span class="name">${c.name}</span><span class="state">${c.pass ? 'PASS' : 'FAIL'}</span></div>`).join('');
+    const m = S.lastMetrics;
+    $('summary').innerHTML = `<span>心跳 #<b>${S.seq}</b></span><span>全屏事件 <b>${S.fsEvents.length}</b></span><span>rAF 平均 <b>${m.rafAvg}ms</b></span><span>rAF 最近最大 <b>${m.rafRecentMax}ms</b></span><span>rAF 停滞 <b>${m.rafStale}ms</b></span><span>违规事件 <b>${S.violations.length}</b></span>`;
+    $('metrics').innerHTML = `
+      <div>inner <b>${m.innerWidth}×${m.innerHeight}</b> / outer <b>${m.outerWidth}×${m.outerHeight}</b></div>
+      <div>screen <b>${m.screenWidth}×${m.screenHeight}</b> / avail <b>${m.availWidth}×${m.availHeight}</b></div>
+      <div>client <b>${m.clientWidth}×${m.clientHeight}</b> / dpr <b>${m.dpr}</b></div>
+      <div>visualViewport <b>${m.vvWidth}×${m.vvHeight} ×${m.vvScale}</b> / window <b>${m.screenX},${m.screenY}</b></div>
+      <div>fullscreenElement <b>${m.fsElement}</b> / enabled <b>${m.fsEnabled}</b> / CSS border <b>${m.cssFsBorder}</b></div>
+      <div>hidden <b>${m.hidden}</b> / visibility <b>${m.visibility}</b> / hasFocus <b>${m.hasFocus}</b></div>
+      <div>rAF frames <b>${m.rafFrames}</b> / avg <b>${m.rafAvg}ms</b> / stale <b>${m.rafStale}ms</b></div>
+      <div>UA: <b>${m.ua}</b></div>`;
+  }
+
+  function renderLog() {
+    const lines = S.events.slice(-10).map(e => {
+      const parts = [`[${e.at.toFixed(0)}ms]`, e.name];
+      if (e.reason) parts.push(e.reason);
+      if (e.trusted !== undefined) parts.push('isTrusted=' + e.trusted);
+      if (e.hidden !== undefined) parts.push('hidden=' + e.hidden, 'hasFocus=' + e.hasFocus, 'fs=' + e.fullscreen);
+      return parts.join(' ');
+    });
+    const errs = S.errors.length ? '\nERRORS: ' + S.errors.join(' | ') : '';
+    $('log').textContent = lines.join('\n') + errs;
+  }
+
+  async function send(payload) {
+    try {
+      const res = await fetch('/api/event', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), keepalive: true });
+      return res.ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function tickHeartbeat() {
+    S.seq++;
+    const cs = checks();
+    const m = metrics();
+    S.lastChecks = cs;
+    S.lastMetrics = m;
+    S.evalCount++;
+    render();
+    S.rafRecentMax = 0;
+    const payload = {
+      type: 'heartbeat', seq: S.seq, activated: S.activated,
+      t: Math.round(now() * 10) / 10, wall: Date.now(),
+      hidden: m.hidden, visibility: m.visibility, hasFocus: m.hasFocus,
+      fullscreen: !!document.fullscreenElement, allPass: cs.every(c => c.pass),
+      checks: cs.map(c => ({ id: c.id, pass: c.pass })),
+      metrics: m, raf: { avg: m.rafAvg, stale: m.rafStale, recentMax: m.rafRecentMax, frames: m.rafFrames },
+      violations: S.violations.slice(-20), events: S.events.slice(-15),
+    };
+    send(payload);
+  }
+
+  document.addEventListener('click', (e) => {
+    if (!S.arm || S.activated) return;
+    S.arm = false;
+    S.clickAt = now();
+    recordEvent('user-click', { target: e.target && e.target.id || e.target && e.target.tagName });
+    let p;
+    try {
+      p = document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+    } catch (err) {
+      S.arm = true;
+      S.errors.push(String(err));
+      $('overlayErr').textContent = String(err);
+      recordEvent('fullscreen-request-throw', { message: String(err) });
+      return;
+    }
+    if (p && p.catch) {
+      p.catch(err => {
+        S.arm = true;
+        S.errors.push(String(err));
+        $('overlayErr').textContent = 'requestFullscreen 被拒绝: ' + String(err);
+        recordEvent('fullscreen-request-error', { message: String(err) });
+        send({ type: 'event', name: 'fullscreen-request-error', message: String(err) });
+      });
+    }
+  }, true);
+
+  document.addEventListener('fullscreenchange', (e) => {
+    const has = !!document.fullscreenElement;
+    const item = { at: Math.round(now() * 10) / 10, trusted: e.isTrusted, hasElement: has, element: has ? document.fullscreenElement.tagName : null };
+    S.fsEvents.push(item);
+    recordEvent('fullscreenchange', item);
+    if (has && !S.activated) {
+      S.activated = true;
+      S.enterAt = now();
+      S.enterLatency = Math.round((S.enterAt - S.clickAt) * 10) / 10;
+      $('overlay').style.display = 'none';
+      $('app').classList.add('on');
+      send({ type: 'event', name: 'activated', trusted: e.isTrusted, enterLatency: S.enterLatency, at: item.at });
+    }
+  });
+  document.addEventListener('fullscreenerror', (e) => {
+    S.errors.push('fullscreenerror isTrusted=' + e.isTrusted);
+    recordEvent('fullscreenerror', { trusted: e.isTrusted });
+  });
+
+  document.addEventListener('visibilitychange', (e) => {
+    const it = { trusted: e.isTrusted };
+    recordEvent('visibilitychange', it);
+    if (S.activated && (document.hidden || document.visibilityState !== 'visible')) violation('visibilitychange -> ' + document.visibilityState);
+  });
+  window.addEventListener('blur', (e) => {
+    recordEvent('window-blur', { trusted: e.isTrusted });
+    if (S.activated) violation('window blur');
+  });
+  window.addEventListener('focus', (e) => recordEvent('window-focus', { trusted: e.isTrusted }));
+  window.addEventListener('pagehide', (e) => {
+    recordEvent('pagehide', { trusted: e.isTrusted });
+    if (S.activated) violation('pagehide');
+  });
+  document.addEventListener('freeze', () => { recordEvent('freeze'); if (S.activated) violation('freeze'); });
+  document.addEventListener('resume', () => recordEvent('resume'));
+  window.addEventListener('resize', () => recordEvent('resize'));
+
+  // Poll focus/visibility too, in case an event itself is suppressed.
+  setInterval(() => {
+    if (!S.activated) return;
+    if (document.hidden || document.visibilityState !== 'visible') violation('poll hidden/visibility=' + document.visibilityState);
+    if (!document.hasFocus()) violation('poll hasFocus=false');
+  }, 250);
+
+  setInterval(tickHeartbeat, 1000);
+  tickHeartbeat();
+  recordEvent('page-ready', { trusted: true });
+  send({ type: 'event', name: 'page-ready', at: Math.round(now() * 10) / 10 });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+
+# Third-party CEF binaries (fetch with scripts/setup_cef.ps1)
+third_party/
+
+# Local runtime/test data
+artifacts/
+userdata/
+*.log
+*.exe
+*.pdb
+*.ilk
+*.obj
+
+# IDE
+.vs/
+.vscode/
+CMakeUserPresets.json
